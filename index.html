@@ -1,0 +1,587 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import axios from "axios";
+import "@/App.css";
+
+const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+const API = `${BACKEND_URL}/api`;
+
+function normalize(s) {
+    return (s || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9 ]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+const STORY_KEYWORDS = {
+    szalmakalap: ["szalma", "kalap"],
+    bekes_medve: ["medve", "bekes"],
+    gorogdinnyefold: ["dinnye", "gorog", "orzo"],
+    tucsokora: ["tucs", "tucsok ora", "tucskora"],
+    versenyautos_mese: ["verseny", "versenyauto", "auto", "dani", "turbo"],
+    nyulacska_harangocska: ["nyul", "nyulacska", "harang", "harangocska"],
+};
+
+function matchStory(transcript, stories) {
+    const t = normalize(transcript);
+    if (!t) return null;
+    // exact title match (normalized) — also covers titles broken by spaces
+    for (const s of stories) {
+        const nt = normalize(s.title);
+        if (t.includes(nt)) return s;
+        // also try the title with spaces removed (e.g. "szalmakalap" inside "szalma kalap")
+        if (t.replace(/\s+/g, "").includes(nt.replace(/\s+/g, ""))) return s;
+    }
+    // keyword fallback
+    for (const s of stories) {
+        const kws = STORY_KEYWORDS[s.id] || [];
+        if (kws.some((k) => t.includes(k))) return s;
+    }
+    return null;
+}
+
+// Build star + firefly elements once
+function StarryBg() {
+    const stars = useMemo(() => {
+        const arr = [];
+        for (let i = 0; i < 80; i++) {
+            const size = Math.random();
+            arr.push({
+                id: i,
+                top: Math.random() * 75,
+                left: Math.random() * 100,
+                dur: (2 + Math.random() * 3).toFixed(2),
+                delay: (Math.random() * 4).toFixed(2),
+                cls: size > 0.92 ? "big" : size < 0.35 ? "tiny" : "",
+            });
+        }
+        return arr;
+    }, []);
+
+    const fireflies = useMemo(() => {
+        const arr = [];
+        for (let i = 0; i < 8; i++) {
+            arr.push({
+                id: i,
+                left: 5 + Math.random() * 90,
+                dur: (5 + Math.random() * 4).toFixed(2),
+                delay: (Math.random() * 4).toFixed(2),
+                mx: (Math.random() * 60 - 30).toFixed(0) + "px",
+                my: (-30 - Math.random() * 50).toFixed(0) + "px",
+            });
+        }
+        return arr;
+    }, []);
+
+    return (
+        <>
+            <div className="stars" data-testid="stars-layer">
+                {stars.map((s) => (
+                    <span
+                        key={s.id}
+                        className={`star ${s.cls}`}
+                        style={{
+                            top: `${s.top}%`,
+                            left: `${s.left}%`,
+                            "--dur": `${s.dur}s`,
+                            "--delay": `${s.delay}s`,
+                        }}
+                    />
+                ))}
+            </div>
+            <div className="moon" />
+            {fireflies.map((f) => (
+                <span
+                    key={`f-${f.id}`}
+                    className="firefly"
+                    style={{
+                        left: `${f.left}%`,
+                        "--dur": `${f.dur}s`,
+                        "--delay": `${f.delay}s`,
+                        "--mx": f.mx,
+                        "--my": f.my,
+                    }}
+                />
+            ))}
+        </>
+    );
+}
+
+function App() {
+    const [stories, setStories] = useState([]);
+    const [phase, setPhase] = useState("choosing_storyteller");
+    // phases: choosing_storyteller | choosing_intro_done | idle | intro | listening_choice | confirming | awaiting_start | telling | done
+    const [statusText, setStatusText] = useState("Kuckózzatok be, mindjárt kezdődik a mese… 🌙");
+    const [chosen, setChosen] = useState(null);
+    const [chosenForRef, setChosenForRef] = useState(null);
+    const [storyteller, setStoryteller] = useState(null); // "anya" | "nana"
+    const [highlighted, setHighlighted] = useState(null); // "anya" | "nana" — for intro highlight
+    const storytellerRef = useRef(storyteller);
+    useEffect(() => { storytellerRef.current = storyteller; }, [storyteller]);
+
+    const audioRef = useRef(null);
+    const audioCtxRef = useRef(null);
+    const analyserRef = useRef(null);
+    const audioSrcNodeRef = useRef(null);
+    const rafRef = useRef(null);
+    const recognitionRef = useRef(null);
+    const phaseRef = useRef(phase);
+    useEffect(() => { phaseRef.current = phase; }, [phase]);
+    const storiesRef = useRef(stories);
+    useEffect(() => { storiesRef.current = stories; }, [stories]);
+
+    // Lazy init audio + analyser (must be done after user gesture for AudioContext)
+    const ensureAudio = () => {
+        if (!audioRef.current) {
+            const audio = new Audio();
+            audio.crossOrigin = "anonymous";
+            audioRef.current = audio;
+        }
+        if (!audioCtxRef.current) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            const ctx = new AC();
+            audioCtxRef.current = ctx;
+            const src = ctx.createMediaElementSource(audioRef.current);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 256;
+            src.connect(analyser);
+            analyser.connect(ctx.destination);
+            analyserRef.current = analyser;
+            audioSrcNodeRef.current = src;
+        }
+        if (audioCtxRef.current.state === "suspended") {
+            audioCtxRef.current.resume().catch(() => {});
+        }
+    };
+
+    const startAmpLoop = () => {
+        if (rafRef.current) return;
+        const analyser = analyserRef.current;
+        if (!analyser) return;
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+                const v = (buf[i] - 128) / 128;
+                sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            // Boost for visibility but cap at 1
+            const amp = Math.min(1, rms * 4.2);
+            document.documentElement.style.setProperty("--talk-amp", amp.toFixed(3));
+            rafRef.current = requestAnimationFrame(tick);
+        };
+        rafRef.current = requestAnimationFrame(tick);
+    };
+    const stopAmpLoop = () => {
+        if (rafRef.current) cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        document.documentElement.style.setProperty("--talk-amp", "0");
+    };
+
+    useEffect(() => {
+        axios.get(`${API}/stories`).then((r) => setStories(r.data)).catch(console.error);
+        return () => {
+            try { audioRef.current && audioRef.current.pause(); } catch (_) {}
+            try { recognitionRef.current && recognitionRef.current.abort(); } catch (_) {}
+            stopAmpLoop();
+        };
+    }, []);
+
+    const speak = (text, voice = "hu-HU-NoemiNeural", rate = "-7%", pitch = "+0Hz") => new Promise(async (resolve) => {
+        try {
+            ensureAudio();
+            const res = await axios.post(
+                `${API}/tts`,
+                { text, voice, rate, pitch },
+                { responseType: "blob" }
+            );
+            const url = URL.createObjectURL(res.data);
+            const audio = audioRef.current;
+            audio.src = url;
+            startAmpLoop();
+            const cleanup = () => {
+                URL.revokeObjectURL(url);
+                stopAmpLoop();
+                resolve();
+            };
+            audio.onended = cleanup;
+            audio.onerror = cleanup;
+            await audio.play();
+        } catch (e) {
+            console.error("TTS error", e);
+            stopAmpLoop();
+            resolve();
+        }
+    });
+
+    // Kind male voice for the bedtime opening (storyteller selection)
+    const speakMale = (text) => speak(text, "hu-HU-TamasNeural", "-5%", "+0Hz");
+
+    const listenOnce = (matchFn, timeoutMs = 5000) => new Promise((resolve) => {
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) {
+            setStatusText("A böngésződ nem támogatja a hangfelismerést — használd a gombokat lent! 💛");
+            resolve(null);
+            return;
+        }
+        const rec = new SR();
+        rec.lang = "hu-HU";
+        rec.interimResults = true;
+        rec.maxAlternatives = 3;
+        rec.continuous = false;
+        recognitionRef.current = rec;
+        let finished = false;
+        const finish = (val) => {
+            if (finished) return;
+            finished = true;
+            try { rec.stop(); } catch(_){}
+            resolve(val);
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        rec.onresult = (ev) => {
+            // check all results (interim + final) for a match
+            for (let i = 0; i < ev.results.length; i++) {
+                for (let j = 0; j < ev.results[i].length; j++) {
+                    const transcript = ev.results[i][j].transcript;
+                    const match = matchFn(transcript);
+                    if (match) {
+                        console.log("matched:", transcript);
+                        clearTimeout(timer);
+                        finish(match);
+                        return;
+                    }
+                }
+            }
+        };
+        rec.onerror = (ev) => { console.warn("rec error", ev.error); clearTimeout(timer); finish(null); };
+        rec.onend = () => { if (!finished) { clearTimeout(timer); finish(null); } };
+        try { rec.start(); } catch (e) { console.warn(e); finish(null); }
+    });
+
+    // Cancel any in-progress recognition (used when user clicks a button instead of speaking)
+    const abortRecognition = () => {
+        try { recognitionRef.current && recognitionRef.current.abort(); } catch (_) {}
+    };
+
+    // ===== Storyteller selection (first interaction) =====
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const STORYTELLER_KEYS = {
+        anya: ["anya", "anyu", "anyut", "anyat", "anyut valasztom", "anyat valasztom"],
+        nana: ["nana", "nanat", "nanaval", "nana legyen"],
+    };
+
+    const matchStoryteller = (transcript) => {
+        const t = normalize(transcript);
+        if (!t) return null;
+        for (const [key, words] of Object.entries(STORYTELLER_KEYS)) {
+            if (words.some((w) => t.includes(w))) return key;
+        }
+        return null;
+    };
+
+    const playSelectionIntro = async () => {
+        // Speak intro broken into chunks so we can highlight Anya / Nana when their names are spoken
+        await speakMale(
+            "Psszt… Figyelj csak! Kuckózz be gyorsan a puha párnádra. Eljött a pihenés ideje, és a kiscsillagok már mind az eget nézik."
+        );
+        await sleep(300);
+        await speakMale("Ki legyen ma a mesetündér?");
+        await sleep(300);
+        setHighlighted("anya");
+        await speakMale("Anya?");
+        setHighlighted(null);
+        await sleep(200);
+        await speakMale("Vagy");
+        await sleep(150);
+        setHighlighted("nana");
+        await speakMale("Nana?");
+        setHighlighted(null);
+    };
+
+    const handleStorytellerSelect = async (key) => {
+        // Stop any ongoing audio/recognition
+        try { audioRef.current && audioRef.current.pause(); } catch (_) {}
+        abortRecognition();
+        setStoryteller(key);
+        setHighlighted(null);
+        setPhase("idle");
+        setStatusText(
+            key === "anya"
+                ? "Koppints Anyára vagy nyomj egy gombot! 🌙"
+                : "Koppints Nanára vagy nyomj egy gombot! 🌙"
+        );
+    };
+
+    const handleStartSelection = async () => {
+        if (phaseRef.current !== "choosing_storyteller") return;
+        ensureAudio();
+        setStatusText("Halld a varázsszót… 🌙");
+        await playSelectionIntro();
+        if (phaseRef.current !== "choosing_storyteller") return;
+        setStatusText("Mondd: Anya, vagy Nana? 🎤  vagy koppints rá!");
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+            if (phaseRef.current !== "choosing_storyteller") return;
+            const picked = await listenOnce(matchStoryteller, 5000);
+            if (phaseRef.current !== "choosing_storyteller") return;
+            if (picked) {
+                await handleStorytellerSelect(picked);
+                return;
+            }
+            // Retry once
+            if (attempt === 0) {
+                setStatusText("Nem hallottam jól. Mondd újra: Anya vagy Nana? 🎤");
+                await speakMale("Nem hallottam jól. Mondd újra: Anya vagy Nana?");
+            }
+        }
+        setStatusText("Koppints az egyik mesetündérre! 👆💛");
+    };
+
+    // ===== Story flow (existing) =====
+
+    const runStoryFlow = async (story) => {
+        setChosen(story);
+        setChosenForRef(story);
+        setPhase("confirming");
+        const tellerName = storytellerRef.current === "anya" ? "Anya" : "Nana";
+        setStatusText(`${tellerName} mesél… 🤫 (${story.title})`);
+        await speak(`Na! Ez szuper! Akkor kezdődjön a ${story.title} című mese. Helyezkedjetek el kényelmesen, és ha megvagytok, mondjátok: Kérlek mesélj!`);
+
+        // 3-second pause after confirmation message
+        await new Promise((r) => setTimeout(r, 3000));
+
+        // Up to 2 tries for the magic word
+        let ready = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            setPhase("awaiting_start");
+            setStatusText('Mondjátok: "Kérlek mesélj!" 🎤  vagy nyomd meg a gombot lent!');
+            ready = await listenOnce((transcript) => {
+                const t = normalize(transcript);
+                return t.includes("meselj") || t.includes("kerlek");
+            }, 5000);
+            if (phaseRef.current !== "awaiting_start") return; // user clicked button
+            if (ready) break;
+            const retryMsg = "Sajnos nem értettem a választ, kérlek mondd újra, vagy kérd anyát, hogy nyomja meg a mese gombját.";
+            setStatusText(retryMsg);
+            await speak(retryMsg);
+            if (phaseRef.current !== "awaiting_start") return;
+        }
+
+        if (!ready) {
+            setStatusText('Nyomd meg a "Kérlek mesélj!" gombot, ha készen álltok! 💛');
+            setPhase("done");
+            return;
+        }
+
+        await tellStory(story);
+    };
+
+    const tellStory = async (story) => {
+        // 3-second cozy pause after "Kérlek mesélj!" — give the kids time to settle in
+        setPhase("telling");
+        setStatusText("Helyezkedj el kényelmesen… 🛏️✨");
+        await new Promise((r) => setTimeout(r, 3000));
+
+        setStatusText(`Mese: ${story.title} 📖`);
+        try {
+            const r = await axios.get(`${API}/stories/${story.id}`);
+            await speak(r.data.text);
+        } catch (e) {
+            console.error(e);
+        }
+
+        // 3 seconds of quiet after the story, then the goodnight farewell
+        setStatusText("🌙✨");
+        await new Promise((r) => setTimeout(r, 3000));
+        setStatusText("Jó éjszakát, Fruzsi és Zazi! 🌙✨");
+        await speak(
+            "A mesebeli hősök is mind ágyba bújtak már, és most rátok várnak a legpuhább felhők a tündérálomban. " +
+            "Aludjatok békésen, jó éjszakát Zazi, jó éjszakát Fruzsi! Pusziszórás!"
+        );
+
+        setStatusText("Szép álmokat! 💤✨");
+        setPhase("done");
+    };
+
+    // Entry point — koppintás Nanára
+    const handleAvatarTap = async () => {
+        if (!["idle", "done"].includes(phaseRef.current)) return;
+        const list = storiesRef.current;
+        if (!list.length) return;
+
+        ensureAudio();
+        setChosen(null);
+        setChosenForRef(null);
+
+        setPhase("intro");
+        const tellerName = storytellerRef.current === "anya" ? "Anya" : "Nana";
+        setStatusText(`${tellerName} mesél… 🤫`);
+        // Short, intonation-friendly greeting (the story titles are visible on the buttons)
+        await speak("Szia Fruzsi! Szia Zazi! Melyik mesét szeretnétek ma este hallgatni?");
+
+        // 3-second pause after intro
+        await new Promise((r) => setTimeout(r, 3000));
+
+        // Auto-start mic immediately after the intro finishes
+        // Up to 2 tries (1 retry) — between tries Nana re-asks
+        const RETRY_MSG = "Sajnos nem értettem a választ, kérlek mondd újra, vagy kérd anyát, hogy nyomja meg a mese gombját.";
+        let picked = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            setPhase("listening_choice");
+            setStatusText("Mondd a mese címét vagy nyomj egy gombot! 🎤");
+            picked = await listenOnce((transcript) => matchStory(transcript, storiesRef.current), 5000);
+            // If user already picked via button while we were listening, bail out — runStoryFlow already running
+            if (phaseRef.current !== "listening_choice") return;
+            if (picked) break;
+            // failed — speak the retry message, then mic re-opens on next loop iteration
+            setStatusText(RETRY_MSG);
+            await speak(RETRY_MSG);
+            if (phaseRef.current !== "listening_choice") return;
+        }
+
+        if (!picked) {
+            setStatusText("Válassz a gombokkal! 👇💛");
+            setPhase("done");
+            return;
+        }
+        await runStoryFlow(picked);
+    };
+
+    // Manual story pick (button)
+    const handleStoryButton = async (story) => {
+        // Allow only when not already telling/confirming
+        if (["telling", "confirming"].includes(phaseRef.current)) return;
+        ensureAudio();
+        abortRecognition();
+        // Skip intro if we are mid-flow, else play intro? — user wants direct selection here
+        await runStoryFlow(story);
+    };
+
+    // Manual "Kérlek mesélj!" button
+    const handlePleaseTellButton = async () => {
+        if (phaseRef.current !== "awaiting_start") return;
+        abortRecognition();
+        if (chosenForRef) {
+            await tellStory(chosenForRef);
+        }
+    };
+
+    const isTalking = phase === "intro" || phase === "confirming" || phase === "telling";
+    const buttonsDisabled = phase === "telling" || phase === "confirming";
+    const isChoosing = phase === "choosing_storyteller";
+    const tellerName = storyteller === "anya" ? "Anya" : "Nana";
+    const avatarSrc = storyteller === "anya" ? "/avatar_anya.png" : "/avatar.png";
+
+    return (
+        <div className="mese-container" data-testid="mese-container">
+            <StarryBg />
+            <h1 className="title-banner" data-testid="title-banner">
+                {isChoosing ? "Ki legyen ma a mesetündér?" : `${tellerName} mesemondó`}
+            </h1>
+
+            {isChoosing ? (
+                <>
+                    <div className="storyteller-row" data-testid="storyteller-row">
+                        <button
+                            className={`storyteller-card ${highlighted === "anya" ? "lit" : ""}`}
+                            data-testid="choose-anya-btn"
+                            onClick={() => handleStorytellerSelect("anya")}
+                        >
+                            <img src="/avatar_anya.png" alt="Anya" className="storyteller-img" />
+                            <div className="storyteller-name">Anya</div>
+                        </button>
+                        <div className="vagy-text">vagy</div>
+                        <button
+                            className={`storyteller-card ${highlighted === "nana" ? "lit" : ""}`}
+                            data-testid="choose-nana-btn"
+                            onClick={() => handleStorytellerSelect("nana")}
+                        >
+                            <img src="/avatar.png" alt="Nana" className="storyteller-img" />
+                            <div className="storyteller-name">Nana</div>
+                        </button>
+                    </div>
+
+                    <div className="instruction" data-testid="instruction-text">
+                        {statusText}
+                    </div>
+
+                    <div className="story-buttons" data-testid="storyteller-actions">
+                        <button
+                            className="story-btn"
+                            data-testid="start-selection-btn"
+                            onClick={handleStartSelection}
+                        >
+                            🌙 Hallgassuk a bevezetőt 🌙
+                        </button>
+                    </div>
+
+                    <div className="btn-label-hint">
+                        💡 A bevezető végén mondd ki: <strong>Anya</strong> vagy <strong>Nana</strong> — vagy koppints a képére!
+                    </div>
+                </>
+            ) : (
+                <>
+                    <div
+                        className={`avatar-wrap ${isTalking ? "talking" : ""}`}
+                        data-testid="avatar-button"
+                        onClick={handleAvatarTap}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") handleAvatarTap(); }}
+                    >
+                        <div className="glow" />
+                        <img className="avatar-img" src={avatarSrc} alt={`${tellerName} mesélő`} data-testid="avatar-img" />
+                    </div>
+
+                    <div className="instruction" data-testid="instruction-text">
+                        {statusText}
+                    </div>
+
+                    <div className="status-pill" data-testid="status-pill">
+                        {phase === "idle" && "Készen állok ✨"}
+                        {phase === "intro" && "Bevezető…"}
+                        {phase === "listening_choice" && "Hallgatlak… 🎤"}
+                        {phase === "confirming" && "Megerősítés…"}
+                        {phase === "awaiting_start" && "Várom a varázsszót… 🎤"}
+                        {phase === "telling" && (chosen ? `Most: ${chosen.title}` : "Mese folyamatban…")}
+                        {phase === "done" && "Készen állok újra ✨"}
+                    </div>
+
+                    <div className="story-buttons" data-testid="story-buttons">
+                        {stories.map((s) => (
+                            <button
+                                key={s.id}
+                                className="story-btn"
+                                data-testid={`story-btn-${s.id}`}
+                                disabled={buttonsDisabled}
+                                onClick={() => handleStoryButton(s)}
+                            >
+                                {s.title}
+                            </button>
+                        ))}
+                        {phase === "awaiting_start" && (
+                            <button
+                                className="story-btn"
+                                data-testid="please-tell-btn"
+                                onClick={handlePleaseTellButton}
+                            >
+                                ✨ Kérlek mesélj! ✨
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="btn-label-hint">
+                        💡 Beszélj {tellerName}-hoz vagy nyomd meg a gombokat — mindkét módon működik!
+                    </div>
+                </>
+            )}
+        </div>
+    );
+}
+
+export default App;
